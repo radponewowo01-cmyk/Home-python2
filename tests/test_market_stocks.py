@@ -325,6 +325,33 @@ class MarketStockTests(unittest.TestCase):
             [{**official_stock, "symbol": "3090.TW"}],
         )
 
+    def test_official_market_list_uses_available_sources_when_one_times_out(self):
+        listed_stocks = [
+            {"code": "2330", "name": "台積電", "market": "上市"},
+        ]
+
+        def fetch_source(market, source):
+            if market == "上櫃":
+                raise stock_app.requests.ConnectTimeout("TPEx timed out")
+            return listed_stocks if market == "上市" else [
+                {"code": "6488", "name": "環球晶", "market": "興櫃"},
+            ]
+
+        with mock.patch.object(
+            stock_app,
+            "fetch_market_source",
+            side_effect=fetch_source,
+        ):
+            stocks = stock_app.get_market_stock_list()
+
+        self.assertEqual(
+            stocks,
+            [
+                {"code": "2330", "name": "台積電", "market": "上市"},
+                {"code": "6488", "name": "環球晶", "market": "興櫃"},
+            ],
+        )
+
     def test_query_accepts_stock_not_in_saved_list(self):
         yahoo_matches = [[
             {"code": "2330", "name": "Taiwan Semiconductor", "market": "上市", "symbol": "2330.TW"},

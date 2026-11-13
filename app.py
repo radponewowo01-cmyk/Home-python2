@@ -21,6 +21,7 @@ MAX_STOCKS = 100
 MAX_SAVED_JOBS = 5
 STOCK_CODE_PATTERN = re.compile(r"(?:\d{1,6}|\d{5}[A-Z])")
 MARKET_STOCK_CACHE_SECONDS = 6 * 60 * 60
+MARKET_STOCK_PARTIAL_CACHE_SECONDS = 5 * 60
 YAHOO_SEARCH_URL = "https://query1.finance.yahoo.com/v1/finance/search"
 YAHOO_SEARCH_HEADERS = {
     "User-Agent": (
@@ -425,16 +426,37 @@ def get_market_stock_list():
                 for market, source in MARKET_STOCK_SOURCES.items()
             }
             stocks_by_market = {}
-            for future, market in futures.items():
-                stocks_by_market[market] = future.result()
+            failed_markets = []
+            for future in as_completed(futures):
+                market = futures[future]
+                try:
+                    stocks_by_market[market] = future.result()
+                except (requests.RequestException, ValueError) as error:
+                    failed_markets.append((market, error))
+                    app.logger.warning(
+                        "無法取得%s官方股票名單：%s",
+                        market,
+                        error,
+                    )
+
+        if not stocks_by_market:
+            failures = "；".join(
+                f"{market}：{error}"
+                for market, error in failed_markets
+            )
+            raise ValueError(f"無法讀取任何官方股票名單。{failures}")
 
         stocks_by_code = {}
         for market in ("上市", "上櫃", "興櫃"):
-            for stock in stocks_by_market[market]:
+            for stock in stocks_by_market.get(market, []):
                 stocks_by_code.setdefault(stock["code"], stock)
         stocks = list(stocks_by_code.values())
         market_stock_cache.update({
-            "expires_at": time.monotonic() + MARKET_STOCK_CACHE_SECONDS,
+            "expires_at": time.monotonic() + (
+                MARKET_STOCK_PARTIAL_CACHE_SECONDS
+                if failed_markets
+                else MARKET_STOCK_CACHE_SECONDS
+            ),
             "stocks": stocks,
         })
         return stocks
