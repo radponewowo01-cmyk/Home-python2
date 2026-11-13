@@ -316,6 +316,24 @@ def resolve_stock_names(stock_list, requested_names):
             stock_names[stock] = name.strip()[:100]
 
     missing_stocks = [stock for stock in stock_list if stock not in stock_names]
+    for stock in missing_stocks:
+        try:
+            matches = search_yahoo_stocks(stock)
+        except (requests.RequestException, ValueError) as error:
+            app.logger.warning(
+                "無法透過 Yahoo Finance 查詢股票 %s 的名稱：%s",
+                stock,
+                error,
+            )
+            continue
+        match = next(
+            (item for item in matches if item["code"] == stock and item["name"]),
+            None,
+        )
+        if match:
+            stock_names[stock] = match["name"][:100]
+
+    missing_stocks = [stock for stock in stock_list if stock not in stock_names]
     if missing_stocks:
         try:
             official_stocks = get_market_stock_list()

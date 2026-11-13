@@ -82,6 +82,7 @@ class MarketStockTests(unittest.TestCase):
             {"code": "3090", "name": "日電貿", "market": "上市"},
         ]
         with (
+            mock.patch.object(stock_app, "search_yahoo_stocks", return_value=[]),
             mock.patch.object(
                 stock_app,
                 "get_market_stock_list",
@@ -97,6 +98,37 @@ class MarketStockTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         persist.assert_called_once_with(["3090"], {"3090": "日電貿"})
         self.assertEqual(response.json["stock_names"], {"3090": "日電貿"})
+
+    def test_stock_list_save_resolves_etf_name_from_yahoo(self):
+        yahoo_matches = [
+            {
+                "code": "00981A",
+                "name": "統一台灣動能",
+                "market": "上市",
+                "symbol": "00981A.TW",
+            },
+        ]
+        with (
+            mock.patch.object(
+                stock_app,
+                "search_yahoo_stocks",
+                return_value=yahoo_matches,
+            ),
+            mock.patch.object(
+                stock_app,
+                "get_market_stock_list",
+                side_effect=AssertionError("Yahoo 已提供名稱，不應查官方名單"),
+            ),
+            mock.patch.object(stock_app, "persist_stock_list") as persist,
+        ):
+            response = self.client.post(
+                "/api/stock-list",
+                json={"stocks": ["00981A"]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        persist.assert_called_once_with(["00981A"], {"00981A": "統一台灣動能"})
+        self.assertEqual(response.json["stock_names"], {"00981A": "統一台灣動能"})
 
     def test_first_mssql_read_returns_empty_list_without_json_seed(self):
         class FakeCursor:
