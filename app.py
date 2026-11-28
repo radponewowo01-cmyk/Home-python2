@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -9,16 +11,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 
 import requests
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
 
+from media_conversion import (
+    MAX_MEDIA_SEGMENT_SECONDS,
+    MediaProcessingError,
+    convert_media_segment,
+    download_media,
+    parse_timecode,
+    validate_media_url,
+)
 from tw_stock import fetch_stock_data
 
 
 app = Flask(__name__)
 jobs = OrderedDict()
 jobs_lock = threading.Lock()
+media_jobs = OrderedDict()
+media_jobs_lock = threading.Lock()
 MAX_STOCKS = 100
 MAX_SAVED_JOBS = 5
+MAX_MEDIA_JOBS = 5
+MEDIA_JOB_TTL_SECONDS = 30 * 60
 STOCK_CODE_PATTERN = re.compile(r"(?:\d{1,6}|\d{5}[A-Z])")
 MARKET_STOCK_CACHE_SECONDS = 6 * 60 * 60
 MARKET_STOCK_PARTIAL_CACHE_SECONDS = 5 * 60
@@ -684,6 +698,178 @@ def index():
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+
+
+def cleanup_media_job(job):
+    job_directory = job.get("directory")
+    if job_directory:
+        shutil.rmtree(job_directory, ignore_errors=True)
+
+
+def purge_media_jobs():
+    expired_jobs = []
+    cutoff = time.time() - MEDIA_JOB_TTL_SECONDS
+    with media_jobs_lock:
+        for job_id, job in list(media_jobs.items()):
+            if job["status"] not in ("queued", "running") and job["created_at"] < cutoff:
+                expired_jobs.append(media_jobs.pop(job_id))
+    for job in expired_jobs:
+        cleanup_media_job(job)
+
+
+def expire_media_job(job_id):
+    with media_jobs_lock:
+        job = media_jobs.get(job_id)
+        if not job or job["status"] in ("queued", "running"):
+            return
+        job = media_jobs.pop(job_id)
+    cleanup_media_job(job)
+
+
+def run_media_job(job_id, url, allowed_hosts, start_seconds, end_seconds):
+    with media_jobs_lock:
+        media_jobs[job_id]["status"] = "running"
+        media_jobs[job_id]["stage"] = "downloading"
+
+    job_directory = None
+    try:
+        job_directory = tempfile.mkdtemp(prefix="home-python2-media-")
+        source_path = os.path.join(job_directory, "source.media")
+        output_path = os.path.join(job_directory, "audio_segment.mp3")
+        download_media(url, source_path, allowed_hosts)
+        with media_jobs_lock:
+            media_jobs[job_id]["stage"] = "converting"
+        convert_media_segment(source_path, output_path, start_seconds, end_seconds)
+        os.remove(source_path)
+        with media_jobs_lock:
+            media_jobs[job_id].update({
+                "status": "completed",
+                "stage": "completed",
+                "directory": job_directory,
+                "output_path": output_path,
+            })
+        expiry_timer = threading.Timer(MEDIA_JOB_TTL_SECONDS, expire_media_job, (job_id,))
+        expiry_timer.daemon = True
+        expiry_timer.start()
+    except MediaProcessingError as error:
+        app.logger.warning("媒體轉檔工作 %s 失敗：%s", job_id, error)
+        with media_jobs_lock:
+            media_jobs[job_id].update({
+                "status": "failed",
+                "stage": "failed",
+                "error": str(error),
+            })
+        if job_directory:
+            shutil.rmtree(job_directory, ignore_errors=True)
+    except Exception:
+        app.logger.exception("媒體轉檔工作 %s 發生未預期錯誤", job_id)
+        with media_jobs_lock:
+            media_jobs[job_id].update({
+                "status": "failed",
+                "stage": "failed",
+                "error": "轉檔時發生未預期錯誤，請稍後再試。",
+            })
+        if job_directory:
+            shutil.rmtree(job_directory, ignore_errors=True)
+
+
+def get_media_job_payload(job_id, job):
+    payload = {
+        "job_id": job_id,
+        "status": job["status"],
+        "stage": job["stage"],
+    }
+    if job["status"] == "failed":
+        payload["error"] = job["error"]
+    if job["status"] == "completed":
+        payload["download_url"] = f"/api/media-jobs/{job_id}/download"
+    return payload
+
+
+@app.post("/api/media-jobs")
+def create_media_job():
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify(error="轉檔參數格式無效。"), 400
+    if payload.get("authorized") is not True:
+        return jsonify(error="請確認你擁有或已獲授權下載及轉換此媒體。"), 400
+
+    allowed_hosts = [
+        host.strip()
+        for host in os.environ.get("MEDIA_ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    ]
+    if not allowed_hosts:
+        return jsonify(error="伺服器尚未設定 MEDIA_ALLOWED_HOSTS，請聯絡管理員。"), 503
+
+    try:
+        url = validate_media_url(payload.get("url"), allowed_hosts)
+        start_seconds = parse_timecode(payload.get("start_time"))
+        end_seconds = parse_timecode(payload.get("end_time"))
+    except MediaProcessingError as error:
+        return jsonify(error=str(error)), 400
+
+    if end_seconds <= start_seconds:
+        return jsonify(error="結束時間必須晚於開始時間。"), 400
+    if end_seconds - start_seconds > MAX_MEDIA_SEGMENT_SECONDS:
+        return jsonify(error="單次轉檔區段不可超過 90 分鐘。"), 400
+
+    purge_media_jobs()
+    with media_jobs_lock:
+        if any(job["status"] in ("queued", "running") for job in media_jobs.values()):
+            return jsonify(error="目前已有媒體轉檔工作進行中，請稍後再試。"), 409
+
+        while len(media_jobs) >= MAX_MEDIA_JOBS:
+            _, old_job = media_jobs.popitem(last=False)
+            cleanup_media_job(old_job)
+
+        job_id = uuid.uuid4().hex
+        media_jobs[job_id] = {
+            "status": "queued",
+            "stage": "queued",
+            "created_at": time.time(),
+        }
+
+    threading.Thread(
+        target=run_media_job,
+        args=(job_id, url, allowed_hosts, start_seconds, end_seconds),
+        daemon=True,
+    ).start()
+    return jsonify(job_id=job_id), 202
+
+
+@app.get("/api/media-jobs/<job_id>")
+def get_media_job(job_id):
+    purge_media_jobs()
+    with media_jobs_lock:
+        job = media_jobs.get(job_id)
+        if not job:
+            return jsonify(error="轉檔工作已不存在或已過期，請重新執行。"), 404
+        response = jsonify(get_media_job_payload(job_id, job))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+@app.get("/api/media-jobs/<job_id>/download")
+def download_media_job(job_id):
+    purge_media_jobs()
+    with media_jobs_lock:
+        job = media_jobs.get(job_id)
+        if not job:
+            return jsonify(error="轉檔檔案已不存在或已過期，請重新執行。"), 404
+        if job["status"] != "completed":
+            return jsonify(error="MP3 尚未準備完成。"), 409
+        output_path = job["output_path"]
+
+    response = send_file(
+        output_path,
+        mimetype="audio/mpeg",
+        as_attachment=True,
+        download_name="audio_segment.mp3",
+        conditional=False,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/api/stock-list")

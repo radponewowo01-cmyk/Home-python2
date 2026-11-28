@@ -96,6 +96,23 @@
     }
     .period-button[aria-pressed="true"] { border-color: var(--green); color: var(--green-dark); background: var(--soft-green); }
     .period-button:disabled { cursor: wait; opacity: .6; }
+    .media-converter { margin-bottom: 24px; padding: 21px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+    .media-heading { margin-bottom: 7px; color: var(--green); font-size: 12px; font-weight: 700; }
+    .media-description { margin-bottom: 17px; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .media-fields { display: grid; grid-template-columns: minmax(0, 1fr) 150px 150px; gap: 10px; align-items: end; }
+    .media-field label { margin-bottom: 6px; }
+    .media-input { width: 100%; min-width: 0; min-height: 39px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: #fbfcf8; color: var(--ink); font: 13px ui-monospace, Consolas, monospace; }
+    .media-input:focus { border-color: var(--green); outline: 2px solid var(--soft-green); }
+    .media-consent { display: flex; align-items: start; gap: 8px; margin: 13px 0; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.6; }
+    .media-consent input { margin-top: 3px; }
+    .media-actions { display: flex; align-items: center; gap: 10px; }
+    .media-submit { min-height: 40px; padding: 8px 18px; border: 0; border-radius: 4px; background: var(--green); color: white; font-size: 13px; font-weight: 700; }
+    .media-submit:hover:not(:disabled) { background: var(--green-dark); }
+    .media-submit:disabled { cursor: wait; opacity: .65; }
+    .media-download { display: inline-block; padding: 10px 15px; border: 1px solid var(--green); border-radius: 4px; color: var(--green-dark); background: var(--soft-green); font-size: 13px; font-weight: 700; text-decoration: none; }
+    .media-download[hidden] { display: none; }
+    .media-status { margin-top: 13px; padding: 10px 12px; border-radius: 4px; background: #f2f5f0; color: var(--muted); font-size: 13px; }
+    .media-status.error { color: #9c3827; background: var(--soft-coral); }
     .list-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
     .save-button {
       min-height: 43px; border: 1px solid var(--line); border-radius: 4px;
@@ -158,6 +175,9 @@
       .heading { align-items: start; flex-direction: column; gap: 9px; }
       h1 { font-size: 27px; }
       .source-note { white-space: normal; }
+      .media-converter { padding: 17px; }
+      .media-fields { grid-template-columns: 1fr 1fr; }
+      .media-field:first-child { grid-column: 1 / -1; }
       .workspace { grid-template-columns: 1fr; gap: 14px; }
       .control-panel { position: static; padding: 17px; }
       .stock-list { max-height: 150px; }
@@ -176,6 +196,37 @@
     <span class="top-note">台灣股票資料 · 法人持股、融資融券與股價行情</span>
   </header>
   <main>
+    <section class="media-converter" aria-labelledby="media-title">
+      <p class="media-heading">AUDIO / MP3 CONVERTER</p>
+      <h2 id="media-title">音訊區段轉 MP3</h2>
+      <p class="media-description">輸入已獲授權的直接音訊／影片檔網址，設定要轉換的起訖時間。僅接受 HTTPS 媒體檔網址，不支援 YouTube 影片頁面網址；每次最多轉換 90 分鐘。</p>
+      <form id="media-form">
+        <div class="media-fields">
+          <div class="media-field">
+            <label for="media-url">直接媒體檔網址</label>
+            <input id="media-url" class="media-input" type="url" required autocomplete="url" placeholder="https://example.com/audio-file">
+          </div>
+          <div class="media-field">
+            <label for="media-start">開始時間</label>
+            <input id="media-start" class="media-input" type="text" inputmode="numeric" required placeholder="00:00" aria-describedby="media-time-hint">
+          </div>
+          <div class="media-field">
+            <label for="media-end">結束時間</label>
+            <input id="media-end" class="media-input" type="text" inputmode="numeric" required placeholder="03:00" aria-describedby="media-time-hint">
+          </div>
+        </div>
+        <p id="media-time-hint" class="hint">時間格式為 MM:SS 或 HH:MM:SS，例如 01:20 到 02:45。</p>
+        <label class="media-consent">
+          <input id="media-authorized" type="checkbox" required>
+          <span>我擁有此媒體，或已獲得下載及轉換的授權。</span>
+        </label>
+        <div class="media-actions">
+          <button id="media-submit" class="media-submit" type="submit">開始轉檔</button>
+          <a id="media-download" class="media-download" hidden>↓ 下載 MP3</a>
+        </div>
+      </form>
+      <div id="media-status" class="media-status" role="status" aria-live="polite" hidden></div>
+    </section>
     <div class="heading">
       <div>
         <p class="eyebrow">資料擷取工作台　/　01</p>
@@ -248,6 +299,14 @@
     </div>
   </main>
   <script>
+    const mediaForm = document.querySelector("#media-form");
+    const mediaUrlInput = document.querySelector("#media-url");
+    const mediaStartInput = document.querySelector("#media-start");
+    const mediaEndInput = document.querySelector("#media-end");
+    const mediaAuthorizedInput = document.querySelector("#media-authorized");
+    const mediaSubmitButton = document.querySelector("#media-submit");
+    const mediaDownloadLink = document.querySelector("#media-download");
+    const mediaStatus = document.querySelector("#media-status");
     const form = document.querySelector("#query-form");
     const stockCodeInput = document.querySelector("#stock-code");
     const stockListView = document.querySelector("#stock-list");
@@ -374,6 +433,60 @@
       statusBox.className = `status ${state}`;
       statusText.textContent = message;
     }
+
+    function setMediaStatus(message, state = "") {
+      mediaStatus.hidden = !message;
+      mediaStatus.className = `media-status ${state}`;
+      mediaStatus.textContent = message;
+    }
+
+    async function pollMediaJob(jobId) {
+      while (true) {
+        await new Promise(resolve => window.setTimeout(resolve, 1800));
+        const response = await fetch(`/api/media-jobs/${jobId}`, { cache: "no-store" });
+        const job = await response.json();
+        if (!response.ok) throw new Error(job.error || "無法讀取轉檔狀態。");
+        if (job.status === "completed" || job.status === "failed") return job;
+        if (job.stage === "downloading") {
+          setMediaStatus("正在下載媒體來源…");
+        } else if (job.stage === "converting") {
+          setMediaStatus("正在裁切指定區段並轉換 MP3…");
+        } else {
+          setMediaStatus("轉檔工作已排入佇列…");
+        }
+      }
+    }
+
+    mediaForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      mediaSubmitButton.disabled = true;
+      mediaDownloadLink.hidden = true;
+      mediaDownloadLink.removeAttribute("href");
+      setMediaStatus("正在建立轉檔工作…");
+      try {
+        const response = await fetch("/api/media-jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: mediaUrlInput.value.trim(),
+            start_time: mediaStartInput.value.trim(),
+            end_time: mediaEndInput.value.trim(),
+            authorized: mediaAuthorizedInput.checked,
+          }),
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error || "無法開始轉檔。");
+        const job = await pollMediaJob(payload.job_id);
+        if (job.status === "failed") throw new Error(job.error || "轉檔失敗。");
+        mediaDownloadLink.href = job.download_url;
+        mediaDownloadLink.hidden = false;
+        setMediaStatus("轉檔完成，MP3 可供下載。");
+      } catch (error) {
+        setMediaStatus(error.message, "error");
+      } finally {
+        mediaSubmitButton.disabled = false;
+      }
+    });
 
     function setStockListControlsDisabled(disabled) {
       stockCodeInput.disabled = disabled;
